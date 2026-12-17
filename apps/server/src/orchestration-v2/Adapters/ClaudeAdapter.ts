@@ -2774,6 +2774,8 @@ export function makeClaudeQueryOptions(input: {
   if (requestThinkingSummaries && extraArgs["thinking-display"] === undefined) {
     extraArgs["thinking-display"] = "summarized";
   }
+  // A message from another Claude session reaches stdout only as a replayed user frame.
+  extraArgs["replay-user-messages"] = null;
   const pluginDirectories =
     input.settings === undefined ? [] : claudeLaunchArgPluginDirectories(input.settings.launchArgs);
   // A bare --plugin-dir still reaches Claude, which reports the missing path.
@@ -4524,6 +4526,31 @@ function isClaudeLocalCommandEcho(message: SDKMessage): boolean {
   if (message.type !== "user" || !("isReplay" in message) || !message.isReplay) return false;
   const content = message.message.content;
   return typeof content === "string" && content.startsWith("<local-command-stdout>");
+}
+
+// --replay-user-messages echoes every user frame Claude reads, T3's own prompts included.
+function isClaudeUserMessageReplay(message: SDKMessage): boolean {
+  return (
+    message.type === "user" &&
+    "isReplay" in message &&
+    message.isReplay === true &&
+    !isClaudeLocalCommandEcho(message)
+  );
+}
+
+function claudePeerMessageFromReplay(
+  message: SDKMessage,
+): { readonly sender: string; readonly body: string } | null {
+  if (message.type !== "user" || !isClaudeUserMessageReplay(message)) return null;
+  if (message.parent_tool_use_id !== null || message.origin?.kind !== "peer") return null;
+  const content = message.message.content;
+  const body =
+    message.origin.body ??
+    (typeof content === "string"
+      ? content
+      : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""));
+  if (body.trim().length === 0) return null;
+  return { sender: message.origin.name?.trim() || "another session", body };
 }
 
 function claudePendingBackgroundTasksFromRoster(
@@ -14344,6 +14371,52 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const message = input.message;
           const context = yield* Ref.get(activeTurn);
           const liveQuery = yield* Ref.get(queryContext);
+          const peerMessage = claudePeerMessageFromReplay(message);
+          if (peerMessage !== null) {
+            // On an idle session the frame waits in the wake buffer and returns here in the wake's turn.
+            if (context === null || liveQuery?.query !== input.query) {
+              yield* handleRoutedSdkMessage(input);
+              return;
+            }
+            const now = yield* DateTime.now;
+            const uuid = message.type === "user" ? message.uuid : undefined;
+            const nativeItemId =
+              uuid ?? `peer-message:${context.providerTurnId}:${context.itemOrdinals.size}`;
+            const summary = `Message from ${peerMessage.sender}`;
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: CLAUDE_PROVIDER,
+              turnItem: {
+                id: idAllocator.derive.turnItemFromProviderItem({
+                  driver: CLAUDE_PROVIDER,
+                  nativeItemId,
+                }),
+                threadId: context.input.threadId,
+                runId: context.input.runId,
+                nodeId: context.input.rootNodeId,
+                providerThreadId: context.input.providerThread.id,
+                providerTurnId: context.providerTurnId,
+                nativeItemRef: {
+                  driver: CLAUDE_PROVIDER,
+                  nativeId: nativeItemId,
+                  strength: uuid === undefined ? "weak" : "strong",
+                },
+                parentItemId: null,
+                ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+                type: "notification",
+                status: "completed",
+                title: summary,
+                source: { kind: "system" },
+                outcome: "updated",
+                summary,
+                detail: peerMessage.body,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            });
+            return;
+          }
           // The API answering again is recovery; a long text or tool input block emits nothing
           // else. Judged here, in arrival order: held and buffered frames are handled later.
           if (
@@ -15687,6 +15760,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             Stream.runForEach((message) =>
               sdkMessageLock.withPermits(1)(
                 Effect.gen(function* () {
+                  if (
+                    isClaudeUserMessageReplay(message) &&
+                    claudePeerMessageFromReplay(message) === null
+                  ) {
+                    return;
+                  }
                   let firstInit = false;
                   if (
                     (message.type === "assistant" || message.type === "user") &&

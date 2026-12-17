@@ -10550,6 +10550,130 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  describe("messages from other sessions", () => {
+    const userReplay = (uuid: string, content: string, origin?: unknown) =>
+      F.raw({
+        type: "user",
+        message: { role: "user", content },
+        parent_tool_use_id: null,
+        isReplay: true,
+        ...(origin === undefined ? {} : { isSynthetic: true, origin }),
+        uuid,
+      });
+    const peerReplay = (uuid: string, name: string, body: string) =>
+      userReplay(
+        uuid,
+        `<cross-session-message from="uds:/tmp/cc-socks/1.sock" from-name="${name}">\n${body}\n</cross-session-message>`,
+        { kind: "peer", from: "uds:/tmp/cc-socks/1.sock", name, body, fromMode: "prompting" },
+      );
+    const describeItems = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>) => [
+      ...new Map(
+        events.flatMap((e) =>
+          e.type !== "turn_item.updated"
+            ? []
+            : e.turnItem.type === "notification"
+              ? [
+                  [
+                    e.turnItem.id,
+                    `${e.turnItem.providerTurnId} ${e.turnItem.summary}: ${e.turnItem.detail}`,
+                  ] as const,
+                ]
+              : e.turnItem.type === "assistant_message"
+                ? [
+                    [
+                      e.turnItem.id,
+                      `${e.turnItem.providerTurnId} assistant: ${e.turnItem.text}`,
+                    ] as const,
+                  ]
+                : e.turnItem.type === "user_message"
+                  ? [
+                      [
+                        e.turnItem.id,
+                        `${e.turnItem.providerTurnId} user: ${e.turnItem.text}`,
+                      ] as const,
+                    ]
+                  : [],
+        ),
+      ).values(),
+    ];
+
+    it("asks Claude to replay the user messages it reads", () => {
+      const options = ClaudeAdapter.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        nativeThreadId: "native-replay",
+        resume: false,
+        cwd: "/workspace",
+        permissionMode: "default",
+        settings: AUTO_COMPACT_CLAUDE_SETTINGS,
+      });
+      assert.property(options.extraArgs ?? {}, "replay-user-messages");
+      assert.isNull(options.extraArgs?.["replay-user-messages"]);
+    });
+
+    it.effect("shows a message another session sends mid-turn and ignores prompt echoes", () =>
+      Effect.gen(function* () {
+        const run = Effect.fnUntraced(function* (withReplays: boolean) {
+          return yield* Effect.scoped(
+            Effect.gen(function* () {
+              const h = yield* makeClaudeHarness();
+              yield* h.startTurn("Run the checks.");
+              const promptUuid = h.claude.offers()[0]?.uuid ?? "prompt-uuid";
+              yield* h.claude.emitAll([
+                ...(withReplays ? [userReplay(promptUuid, "Run the checks.")] : []),
+                F.assistantText("Running the checks."),
+                ...(withReplays ? [peerReplay("peer-1", "review session", "The tests pass.")] : []),
+                F.assistantText("All checks pass."),
+                F.result({ result: "All checks pass." }),
+              ]);
+              assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+              return describeItems(h.harness.events());
+            }),
+          );
+        });
+        const plain = yield* run(false);
+        const replayed = yield* run(true);
+        const notices = replayed.filter((entry) => entry.includes("Message from"));
+        assert.lengthOf(notices, 1);
+        assert.match(notices[0] ?? "", / Message from review session: The tests pass\.$/);
+        assert.deepEqual(
+          replayed.filter((entry) => !entry.includes("Message from")),
+          plain,
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
+    );
+
+    it.effect("shows a message that wakes an idle session in the wake's turn", () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        yield* h.startTurn("Wait for the review.");
+        yield* h.claude.emitAll([F.assistantText("Waiting."), F.result({ result: "Waiting." })]);
+        assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+
+        yield* h.claude.emitAndWait(peerReplay("peer-2", "review session", "Review done."));
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.awaitContinuation(1);
+        yield* h.startWakeTurn("Message from review session", { providerTurnOrdinal: 2 });
+        yield* h.claude.emitAll([
+          F.assistantText("Thanks for the review."),
+          F.result({
+            result: "Thanks for the review.",
+            origin: { kind: "peer", from: "uds:/tmp/cc-socks/1.sock", body: "Review done." },
+          }),
+        ]);
+        assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+        const items = describeItems(h.harness.events());
+        const notices = items.filter((entry) => entry.includes("Message from"));
+        assert.lengthOf(notices, 1);
+        assert.match(notices[0] ?? "", / Message from review session: Review done\.$/);
+        const firstTurnId = items
+          .find((entry) => entry.endsWith("assistant: Waiting."))
+          ?.split(" ")[0];
+        assert.notEqual(notices[0]?.split(" ")[0], firstTurnId);
+        assert.isTrue(items.some((entry) => entry.endsWith("assistant: Thanks for the review.")));
+      }).pipe(Effect.provide(layerAdapterTest)),
+    );
+  });
+
   describe("native goals", () => {
     const syntheticFrame = (text: string) =>
       F.assistantText(text, {
